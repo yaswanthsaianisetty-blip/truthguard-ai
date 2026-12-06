@@ -1,0 +1,357 @@
+"""TruthGuard AI Flask REST API and SSE streaming backend."""
+
+import json
+import queue
+import re
+import threading
+import time
+from collections import defaultdict, deque
+from typing import Any, Optional
+
+from flask import Flask, Response, jsonify, request, stream_with_context
+from flask_cors import CORS
+
+from config import Config
+from database import (
+    delete_analysis,
+    get_analysis_by_id,
+    init_db,
+    list_analyses,
+    save_analysis,
+)
+from services.ai_service import AIServiceError, NemotronAIService
+from services.article_extractor import ArticleExtractionError, fetch_article_from_url
+from services.fact_checker import run_fact_check_pipeline
+from services.search_service import SearchServiceError
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe per-IP sliding-window rate limiter."""
+
+    def __init__(self, max_requests: int, window_seconds: int = 60):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def is_allowed(self, key: str) -> tuple[bool, int]:
+        if self.max_requests <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._hits[key]
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_requests:
+                retry_after = max(1, int(self.window_seconds - (now - dq[0])))
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+
+def create_app(test_config: Optional[dict[str, Any]] = None) -> Flask:
+    """Create and configure the TruthGuard AI Flask application."""
+    app = Flask(__name__)
+
+    db_path = (
+        test_config.get("DATABASE_PATH", Config.DATABASE_PATH)
+        if test_config
+        else Config.DATABASE_PATH
+    )
+    rate_limit = (
+        test_config.get("RATE_LIMIT_PER_MINUTE", Config.RATE_LIMIT_PER_MINUTE)
+        if test_config
+        else Config.RATE_LIMIT_PER_MINUTE
+    )
+    app.config["DATABASE_PATH"] = db_path
+    app.config["TESTING"] = bool(test_config and test_config.get("TESTING", False))
+
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": Config.CORS_ORIGINS}},
+        supports_credentials=False,
+    )
+
+    init_db(db_path)
+    limiter = SlidingWindowRateLimiter(max_requests=rate_limit, window_seconds=60)
+
+    def _check_rate_limit() -> Optional[Response]:
+        client_ip = request.remote_addr or "unknown"
+        allowed, retry_after = limiter.is_allowed(client_ip)
+        if not allowed:
+            resp = jsonify(
+                {
+                    "error": "Rate limit exceeded. Please wait before submitting another request.",
+                    "retry_after_seconds": retry_after,
+                }
+            )
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+        return None
+
+    def _validate_services_configured() -> Optional[Response]:
+        if not Config.is_ai_configured():
+            provider = Config.get_ai_provider()
+            key_name = (
+                "OPENROUTER_API_KEY" if provider == "openrouter" else "NVIDIA_API_KEY"
+            )
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"{key_name} is missing or still set to a placeholder in .env. "
+                            f"Add a valid {provider.title()} API key to run AI fact-checking."
+                        ),
+                        "code": "AI_NOT_CONFIGURED",
+                    }
+                ),
+                503,
+            )
+        if not Config.is_search_configured():
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "TAVILY_API_KEY is missing or still set to a placeholder in .env. "
+                            "Add a valid Tavily Search API key to enable live web verification."
+                        ),
+                        "code": "SEARCH_NOT_CONFIGURED",
+                    }
+                ),
+                503,
+            )
+        return None
+
+    def _validate_model_override(raw_model: Any) -> tuple[Optional[str], Optional[Response]]:
+        if raw_model is None:
+            return None, None
+        model_str = str(raw_model).strip()
+        if not model_str:
+            return None, None
+        if not re.fullmatch(r"[a-zA-Z0-9._:/-]{2,120}", model_str):
+            return None, (
+                jsonify(
+                    {
+                        "error": "Invalid model identifier format. Use an OpenRouter/NVIDIA model slug like 'nvidia/nemotron-3.5-lightning:free'."
+                    }
+                ),
+                400,
+            )
+        return model_str, None
+
+    @app.get("/api/health")
+    def health_check():
+        provider, _key, _base, active_model = Config.get_ai_config()
+        return jsonify(
+            {
+                "status": "ok",
+                "service": "TruthGuard AI Backend",
+                "ai_provider": provider,
+                "ai_configured": Config.is_ai_configured(),
+                "openrouter_configured": Config.is_openrouter_configured(),
+                "nvidia_configured": Config.is_nvidia_configured(),
+                "search_configured": Config.is_search_configured(),
+                "search_provider": Config.SEARCH_PROVIDER,
+                "model": active_model,
+            }
+        )
+
+    @app.post("/api/fetch-article")
+    def api_fetch_article():
+        limited = _check_rate_limit()
+        if limited is not None:
+            return limited
+
+        data = request.get_json(silent=True) or {}
+        url = (data.get("url") or "").strip()
+        if not url:
+            return jsonify({"error": "Please enter an article URL."}), 400
+
+        try:
+            extracted = fetch_article_from_url(url)
+        except ArticleExtractionError as exc:
+            return jsonify({"error": str(exc)}), exc.status_code
+
+        return jsonify(
+            {
+                "title": extracted.title,
+                "text": extracted.text,
+                "source_url": extracted.source_url,
+                "domain": extracted.domain,
+                "published_date": extracted.published_date,
+                "word_count": extracted.word_count,
+                "char_count": extracted.char_count,
+                "truncated": extracted.truncated,
+            }
+        )
+
+    @app.post("/api/analyze")
+    def api_analyze():
+        limited = _check_rate_limit()
+        if limited is not None:
+            return limited
+
+        if not app.config["TESTING"]:
+            config_err = _validate_services_configured()
+            if config_err is not None:
+                return config_err
+
+        data = request.get_json(silent=True) or {}
+        text = data.get("text")
+        url = data.get("url")
+        title = data.get("title")
+        model, model_err = _validate_model_override(data.get("model"))
+        if model_err is not None:
+            return model_err
+
+        try:
+            report = run_fact_check_pipeline(
+                text=text, url=url, title=title, model=model
+            )
+            saved = save_analysis(app.config["DATABASE_PATH"], report)
+            return jsonify(saved), 201
+        except (ArticleExtractionError, AIServiceError, SearchServiceError) as exc:
+            return jsonify({"error": str(exc)}), exc.status_code
+        except Exception as exc:
+            return jsonify({"error": f"Unexpected analysis error: {exc}"}), 500
+
+    @app.post("/api/analyze/stream")
+    def api_analyze_stream():
+        """Run the 6-stage fact-checking agent and stream real-time SSE progress."""
+        limited = _check_rate_limit()
+        if limited is not None:
+            return limited
+
+        if not app.config["TESTING"]:
+            config_err = _validate_services_configured()
+            if config_err is not None:
+                return config_err
+
+        data = request.get_json(silent=True) or {}
+        text = data.get("text")
+        url = data.get("url")
+        title = data.get("title")
+        model, model_err = _validate_model_override(data.get("model"))
+        if model_err is not None:
+            return model_err
+
+        event_queue: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
+        active_db_path = app.config["DATABASE_PATH"]
+
+        def on_progress(
+            stage: str,
+            status: str,
+            message: str,
+            progress: int,
+            detail: Optional[dict[str, Any]] = None,
+        ) -> None:
+            event_queue.put(
+                {
+                    "type": "progress",
+                    "stage": stage,
+                    "status": status,
+                    "message": message,
+                    "progress": progress,
+                    "detail": detail or {},
+                }
+            )
+
+        def worker() -> None:
+            try:
+                report = run_fact_check_pipeline(
+                    text=text,
+                    url=url,
+                    title=title,
+                    model=model,
+                    progress_callback=on_progress,
+                )
+                saved = save_analysis(active_db_path, report)
+                event_queue.put({"type": "result", "report": saved})
+            except (ArticleExtractionError, AIServiceError, SearchServiceError) as exc:
+                event_queue.put(
+                    {
+                        "type": "error",
+                        "error": str(exc),
+                        "status_code": exc.status_code,
+                    }
+                )
+            except Exception as exc:
+                event_queue.put(
+                    {
+                        "type": "error",
+                        "error": f"Unexpected analysis error: {exc}",
+                        "status_code": 500,
+                    }
+                )
+            finally:
+                event_queue.put(None)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        def generate():
+            while True:
+                item = event_queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+        return Response(
+            stream_with_context(generate()),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/history")
+    def api_list_history():
+        search = request.args.get("search", "")
+        try:
+            limit = min(max(int(request.args.get("limit", 50)), 1), 100)
+            offset = max(int(request.args.get("offset", 0)), 0)
+        except ValueError:
+            return jsonify({"error": "Invalid pagination parameters."}), 400
+
+        items = list_analyses(
+            app.config["DATABASE_PATH"], limit=limit, offset=offset, search=search
+        )
+        return jsonify({"analyses": items, "count": len(items)})
+
+    @app.get("/api/history/<analysis_id>")
+    def api_get_history(analysis_id: str):
+        report = get_analysis_by_id(app.config["DATABASE_PATH"], analysis_id)
+        if report is None:
+            return jsonify({"error": "Analysis report not found."}), 404
+        return jsonify(report)
+
+    @app.delete("/api/history/<analysis_id>")
+    def api_delete_history(analysis_id: str):
+        deleted = delete_analysis(app.config["DATABASE_PATH"], analysis_id)
+        if not deleted:
+            return jsonify({"error": "Analysis report not found."}), 404
+        return jsonify({"deleted": True, "analysis_id": analysis_id})
+
+    @app.errorhandler(404)
+    def handle_404(_err):
+        return jsonify({"error": "API endpoint not found."}), 404
+
+    @app.errorhandler(405)
+    def handle_405(_err):
+        return jsonify({"error": "HTTP method not allowed."}), 405
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=Config.FLASK_PORT,
+        debug=(Config.FLASK_ENV == "development"),
+        threaded=True,
+    )
