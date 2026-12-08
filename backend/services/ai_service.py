@@ -2,6 +2,7 @@
 """AI Service supporting OpenRouter AI and NVIDIA NIM Chat Completions APIs."""
 
 import json
+import os
 import re
 from typing import Any, Optional
 
@@ -9,6 +10,27 @@ import requests
 
 from config import Config
 
+
+# ---------------------------------------------------------
+# OUTPUT TOKEN CONFIGURATION
+# ---------------------------------------------------------
+
+def get_default_max_tokens() -> int:
+    """Get the default AI output-token limit from environment."""
+
+    try:
+        value = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "8192"))
+        return max(512, min(value, 16384))
+    except (TypeError, ValueError):
+        return 8192
+
+
+DEFAULT_MAX_TOKENS = get_default_max_tokens()
+
+
+# ---------------------------------------------------------
+# CUSTOM AI ERROR
+# ---------------------------------------------------------
 
 class AIServiceError(Exception):
     """Raised when AI API calls fail or return invalid results."""
@@ -18,9 +40,9 @@ class AIServiceError(Exception):
         self.status_code = status_code
 
 
-# =========================================================
+# ---------------------------------------------------------
 # JSON RESPONSE PARSER
-# =========================================================
+# ---------------------------------------------------------
 
 def _extract_json_from_text(raw_text: str) -> Any:
     """
@@ -30,7 +52,7 @@ def _extract_json_from_text(raw_text: str) -> Any:
     - Normal JSON
     - Markdown JSON code fences
     - <think>...</think> blocks
-    - Extra text surrounding a JSON object or array
+    - Extra text surrounding JSON
     """
 
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -46,7 +68,6 @@ def _extract_json_from_text(raw_text: str) -> Any:
         flags=re.DOTALL | re.IGNORECASE,
     ).strip()
 
-    # Remove markdown code fences.
     fence_match = re.search(
         r"```(?:json)?\s*([\s\S]*?)```",
         cleaned,
@@ -56,13 +77,13 @@ def _extract_json_from_text(raw_text: str) -> Any:
     if fence_match:
         cleaned = fence_match.group(1).strip()
 
-    # First attempt: complete JSON response.
+    # Try parsing the complete response.
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
         pass
 
-    # Second attempt: extract the outermost JSON object or array.
+    # Try extracting an outer JSON object or array.
     obj_start = cleaned.find("{")
     arr_start = cleaned.find("[")
 
@@ -77,7 +98,6 @@ def _extract_json_from_text(raw_text: str) -> Any:
         opening = cleaned[start]
 
         closing = "}" if opening == "{" else "]"
-
         end = cleaned.rfind(closing)
 
         if end > start:
@@ -89,15 +109,15 @@ def _extract_json_from_text(raw_text: str) -> Any:
                 pass
 
     raise AIServiceError(
-        "AI model returned text, but it could not be parsed as valid JSON. "
-        "Check the model's output format and prompt.",
+        "AI model returned text, but it could not be parsed "
+        "as valid JSON. Check the AI prompt and response format.",
         502,
     )
 
 
-# =========================================================
+# ---------------------------------------------------------
 # AI SERVICE
-# =========================================================
+# ---------------------------------------------------------
 
 class NemotronAIService:
     """
@@ -154,6 +174,14 @@ class NemotronAIService:
             timeout or Config.REQUEST_TIMEOUT_SECONDS
         )
 
+        self.max_tokens = DEFAULT_MAX_TOKENS
+
+        # Optional OpenRouter reasoning effort.
+        # Leave empty unless the selected model supports it.
+        self.reasoning_effort = os.getenv(
+            "OPENROUTER_REASONING_EFFORT", ""
+        ).strip().lower()
+
     # -----------------------------------------------------
     # API KEY VALIDATION
     # -----------------------------------------------------
@@ -182,19 +210,22 @@ class NemotronAIService:
         return False
 
     # -----------------------------------------------------
-    # RESPONSE TEXT EXTRACTION
+    # RESPONSE CONTENT EXTRACTION
     # -----------------------------------------------------
 
     @staticmethod
     def _extract_content(message: dict) -> str:
 
+        if not isinstance(message, dict):
+            return ""
+
         content = message.get("content")
 
-        # Standard response format.
+        # Standard string response.
         if isinstance(content, str):
             return content.strip()
 
-        # Some providers return content as a list of blocks.
+        # Block-based response.
         if isinstance(content, list):
 
             text_parts = []
@@ -227,21 +258,16 @@ class NemotronAIService:
         system_prompt: str,
         user_prompt: str,
         temperature: float = 0.2,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = None,
     ) -> str:
         """
         Send a chat completion request.
 
-        Returns the final assistant text.
-
-        Raises AIServiceError when:
-        - API key is missing.
-        - Provider request fails.
-        - Provider returns an error.
-        - Model returns no usable final text.
+        Uses AI_MAX_OUTPUT_TOKENS when max_tokens is not
+        explicitly supplied by the calling service.
         """
 
-        # Validate API key.
+        # Validate credentials.
         if self._is_placeholder_key():
 
             env_var = (
@@ -261,6 +287,16 @@ class NemotronAIService:
                 "AI provider base URL or model is missing.",
                 503,
             )
+
+        try:
+            output_limit = int(
+                max_tokens if max_tokens is not None
+                else self.max_tokens
+            )
+        except (TypeError, ValueError):
+            output_limit = self.max_tokens
+
+        output_limit = max(512, min(output_limit, 16384))
 
         endpoint = f"{self.base_url}/chat/completions"
 
@@ -301,9 +337,25 @@ class NemotronAIService:
                 },
             ],
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": output_limit,
             "stream": False,
         }
+
+        # Only send reasoning effort if explicitly configured.
+        # The model must support the selected effort.
+        if (
+            self.provider == "openrouter"
+            and self.reasoning_effort in {
+                "low",
+                "medium",
+                "high",
+                "minimal",
+                "none",
+            }
+        ):
+            payload["reasoning"] = {
+                "effort": self.reasoning_effort
+            }
 
         provider_label = (
             "OpenRouter AI"
@@ -336,7 +388,7 @@ class NemotronAIService:
 
             raise AIServiceError(
                 f"Could not connect to {provider_label}. "
-                "Check your internet connection and API endpoint.",
+                "Check your API endpoint and network connection.",
                 502,
             ) from exc
 
@@ -385,7 +437,7 @@ class NemotronAIService:
 
             raise AIServiceError(
                 f"Model '{self.model}' or API endpoint was not found. "
-                "Check your provider configuration and model ID.",
+                "Check your model ID and provider configuration.",
                 502,
             )
 
@@ -401,7 +453,8 @@ class NemotronAIService:
 
             raise AIServiceError(
                 f"{provider_label} returned HTTP "
-                f"{response.status_code}: {response.text[:300]}",
+                f"{response.status_code}: "
+                f"{response.text[:300]}",
                 502,
             )
 
@@ -410,7 +463,6 @@ class NemotronAIService:
         # -------------------------------------------------
 
         try:
-
             data = response.json()
 
         except ValueError as exc:
@@ -420,15 +472,20 @@ class NemotronAIService:
                 502,
             ) from exc
 
-        # Check provider-level errors.
+        if not isinstance(data, dict):
+            raise AIServiceError(
+                f"{provider_label} returned an unexpected response.",
+                502,
+            )
+
+        # Provider-level error.
         api_error = data.get("error")
 
         if api_error:
 
             if isinstance(api_error, dict):
                 error_message = api_error.get(
-                    "message",
-                    str(api_error),
+                    "message", "Unknown provider error"
                 )
             else:
                 error_message = str(api_error)
@@ -440,7 +497,7 @@ class NemotronAIService:
             )
 
         # -------------------------------------------------
-        # EXTRACT COMPLETION CHOICES
+        # EXTRACT COMPLETION
         # -------------------------------------------------
 
         choices = data.get("choices") or []
@@ -457,7 +514,6 @@ class NemotronAIService:
         choice_error = choice.get("error")
 
         if choice_error:
-
             raise AIServiceError(
                 f"{provider_label} completion error: "
                 f"{choice_error}",
@@ -468,10 +524,7 @@ class NemotronAIService:
 
         content = self._extract_content(message)
 
-        # -------------------------------------------------
-        # SUCCESSFUL RESPONSE
-        # -------------------------------------------------
-
+        # Successful response.
         if content:
             return content
 
@@ -480,33 +533,34 @@ class NemotronAIService:
         # -------------------------------------------------
 
         finish_reason = choice.get(
-            "finish_reason",
-            "unknown",
+            "finish_reason", "unknown"
         )
 
         usage = data.get("usage") or {}
 
         completion_tokens = usage.get(
-            "completion_tokens",
-            "unknown",
+            "completion_tokens", "unknown"
         )
 
-        request_id = data.get(
-            "id",
-            "unknown",
+        completion_details = usage.get(
+            "completion_tokens_details"
+        ) or {}
+
+        reasoning_tokens = completion_details.get(
+            "reasoning_tokens", "unknown"
         )
 
-        actual_model = data.get(
-            "model",
-            self.model,
-        )
+        request_id = data.get("id", "unknown")
+
+        actual_model = data.get("model", self.model)
 
         if finish_reason == "length":
 
             detail = (
-                "The model exhausted its token budget before "
-                "producing a final answer. Increase the output "
-                "token limit or shorten the prompt."
+                "The model exhausted its output-token budget "
+                "before producing a final answer. Increase the "
+                "token limit, reduce reasoning effort if supported, "
+                "or shorten the prompt."
             )
 
         elif finish_reason == "tool_calls":
@@ -519,16 +573,14 @@ class NemotronAIService:
         elif finish_reason == "content_filter":
 
             detail = (
-                "The provider stopped generation because of "
-                "a content filter."
+                "The provider stopped generation because "
+                "of a content filter."
             )
 
         else:
 
             detail = (
-                "The provider returned no usable final text. "
-                "The model may have generated reasoning without "
-                "a final answer, or the provider may have failed."
+                "The provider returned no usable final text."
             )
 
         raise AIServiceError(
@@ -536,6 +588,8 @@ class NemotronAIService:
             f"Model={actual_model}, "
             f"finish_reason={finish_reason}, "
             f"completion_tokens={completion_tokens}, "
+            f"reasoning_tokens={reasoning_tokens}, "
+            f"requested_max_tokens={output_limit}, "
             f"request_id={request_id}.",
             502,
         )
@@ -549,10 +603,13 @@ class NemotronAIService:
         system_prompt: str,
         user_prompt: str,
         temperature: float = 0.15,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = None,
     ) -> Any:
         """
-        Generate a JSON response from the configured AI model.
+        Generate and parse a JSON response.
+
+        Uses the configured output-token limit unless
+        the caller explicitly supplies max_tokens.
         """
 
         raw_response = self.chat_completion(
