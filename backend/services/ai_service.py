@@ -15,14 +15,16 @@ from config import Config
 # OUTPUT TOKEN CONFIGURATION
 # ---------------------------------------------------------
 
+MAX_SUPPORTED_OUTPUT_TOKENS = 65536
+
+
 def get_default_max_tokens() -> int:
     """Read and validate the configured output-token limit."""
-
     try:
-        value = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "8192"))
-        return max(512, min(value, 16384))
+        value = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "16384"))
+        return max(512, min(value, MAX_SUPPORTED_OUTPUT_TOKENS))
     except (TypeError, ValueError):
-        return 8192
+        return 16384
 
 
 DEFAULT_MAX_TOKENS = get_default_max_tokens()
@@ -45,15 +47,7 @@ class AIServiceError(Exception):
 # ---------------------------------------------------------
 
 def _extract_json_from_text(raw_text: str) -> Any:
-    """
-    Extract JSON from model output.
-
-    Supports:
-    - Normal JSON
-    - Markdown JSON code fences
-    - <think>...</think> blocks
-    - Extra text surrounding a JSON object or array
-    """
+    """Extract JSON from model output."""
 
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise AIServiceError(
@@ -77,14 +71,11 @@ def _extract_json_from_text(raw_text: str) -> Any:
     if fence_match:
         cleaned = fence_match.group(1).strip()
 
-    # First try parsing the complete response.
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
         pass
 
-    # Find the first JSON object or array and extract
-    # its matching closing bracket safely.
     start_positions = [
         position
         for position in (
@@ -96,13 +87,11 @@ def _extract_json_from_text(raw_text: str) -> Any:
 
     if not start_positions:
         raise AIServiceError(
-            "AI model returned text, but no JSON object or array "
-            "could be found.",
+            "AI model returned text, but no JSON object or array was found.",
             502,
         )
 
     start = min(start_positions)
-    opening = cleaned[start]
 
     expected_closers = {
         "{": "}",
@@ -123,7 +112,6 @@ def _extract_json_from_text(raw_text: str) -> Any:
                 escaped = True
             elif char == '"':
                 in_string = False
-
             continue
 
         if char == '"':
@@ -148,8 +136,7 @@ def _extract_json_from_text(raw_text: str) -> Any:
                     break
 
     raise AIServiceError(
-        "AI model returned text, but it could not be parsed "
-        "as valid JSON. Check the AI prompt and response format.",
+        "AI model response could not be parsed as valid JSON.",
         502,
     )
 
@@ -159,17 +146,7 @@ def _extract_json_from_text(raw_text: str) -> Any:
 # ---------------------------------------------------------
 
 class NemotronAIService:
-    """
-    OpenAI-compatible API client.
-
-    Supported providers:
-
-    OpenRouter:
-    https://openrouter.ai/api/v1/chat/completions
-
-    NVIDIA NIM:
-    https://integrate.api.nvidia.com/v1/chat/completions
-    """
+    """OpenAI-compatible client for OpenRouter and NVIDIA NIM."""
 
     def __init__(
         self,
@@ -219,18 +196,27 @@ class NemotronAIService:
 
         self.timeout = max(5, min(configured_timeout, 300))
 
-        # Separate connection and response timeouts.
         self.connect_timeout = min(10, self.timeout)
         self.read_timeout = self.timeout
 
         self.max_tokens = DEFAULT_MAX_TOKENS
 
-        # Optional OpenRouter reasoning effort.
-        # Leave empty unless the selected model supports it.
-        self.reasoning_effort = os.getenv(
+        # For Nemotron 3.5 Lightning, default to no additional
+        # reasoning effort for compact JSON fact-checking tasks.
+        configured_effort = os.getenv(
             "OPENROUTER_REASONING_EFFORT",
             "",
         ).strip().lower()
+
+        if configured_effort:
+            self.reasoning_effort = configured_effort
+        elif (
+            self.provider == "openrouter"
+            and "nemotron-3.5-lightning" in self.model.lower()
+        ):
+            self.reasoning_effort = "none"
+        else:
+            self.reasoning_effort = ""
 
     # -----------------------------------------------------
     # API KEY VALIDATION
@@ -265,7 +251,6 @@ class NemotronAIService:
 
     @staticmethod
     def _extract_content(message: dict) -> str:
-        """Extract text from common OpenAI-compatible response formats."""
 
         if not isinstance(message, dict):
             return ""
@@ -282,10 +267,7 @@ class NemotronAIService:
                 if not isinstance(item, dict):
                     continue
 
-                if item.get("type") in {
-                    "text",
-                    "output_text",
-                }:
+                if item.get("type") in {"text", "output_text"}:
                     value = item.get("text", "")
 
                     if isinstance(value, str) and value.strip():
@@ -306,14 +288,7 @@ class NemotronAIService:
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
     ) -> str:
-        """
-        Send a chat completion request.
 
-        Uses AI_MAX_OUTPUT_TOKENS when max_tokens is not
-        explicitly supplied by the calling service.
-        """
-
-        # Validate credentials.
         if self._is_placeholder_key():
 
             env_var = (
@@ -335,18 +310,11 @@ class NemotronAIService:
             )
 
         if not isinstance(system_prompt, str) or not system_prompt.strip():
-            raise AIServiceError(
-                "AI system prompt cannot be empty.",
-                400,
-            )
+            raise AIServiceError("AI system prompt cannot be empty.", 400)
 
         if not isinstance(user_prompt, str) or not user_prompt.strip():
-            raise AIServiceError(
-                "AI user prompt cannot be empty.",
-                400,
-            )
+            raise AIServiceError("AI user prompt cannot be empty.", 400)
 
-        # Validate output-token limit.
         try:
             output_limit = int(
                 max_tokens if max_tokens is not None
@@ -355,13 +323,12 @@ class NemotronAIService:
         except (TypeError, ValueError):
             output_limit = self.max_tokens
 
-        output_limit = max(512, min(output_limit, 16384))
+        output_limit = max(
+            512,
+            min(output_limit, MAX_SUPPORTED_OUTPUT_TOKENS),
+        )
 
         endpoint = f"{self.base_url}/chat/completions"
-
-        # -------------------------------------------------
-        # HEADERS
-        # -------------------------------------------------
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -370,18 +337,8 @@ class NemotronAIService:
         }
 
         if self.provider == "openrouter":
-
-            headers["HTTP-Referer"] = (
-                Config.OPENROUTER_SITE_URL
-            )
-
-            headers["X-Title"] = (
-                Config.OPENROUTER_APP_NAME
-            )
-
-        # -------------------------------------------------
-        # REQUEST PAYLOAD
-        # -------------------------------------------------
+            headers["HTTP-Referer"] = Config.OPENROUTER_SITE_URL
+            headers["X-Title"] = Config.OPENROUTER_APP_NAME
 
         payload = {
             "model": self.model,
@@ -400,7 +357,7 @@ class NemotronAIService:
             "stream": False,
         }
 
-        # Only send reasoning effort when explicitly configured.
+        # OpenRouter reasoning controls.
         if (
             self.provider == "openrouter"
             and self.reasoning_effort in {
@@ -421,10 +378,6 @@ class NemotronAIService:
             else "NVIDIA API"
         )
 
-        # -------------------------------------------------
-        # SEND REQUEST
-        # -------------------------------------------------
-
         response = None
 
         try:
@@ -441,14 +394,14 @@ class NemotronAIService:
         except requests.exceptions.Timeout as exc:
             raise AIServiceError(
                 f"{provider_label} request timed out after "
-                f"{self.timeout} seconds. Please try again.",
+                f"{self.timeout} seconds.",
                 504,
             ) from exc
 
         except requests.exceptions.ConnectionError as exc:
             raise AIServiceError(
                 f"Could not connect to {provider_label}. "
-                "Check your API endpoint and network connection.",
+                "Check the API endpoint and network connection.",
                 502,
             ) from exc
 
@@ -465,7 +418,6 @@ class NemotronAIService:
                 provider_label=provider_label,
                 output_limit=output_limit,
             )
-
         finally:
             if response is not None:
                 response.close()
@@ -483,12 +435,7 @@ class NemotronAIService:
 
         status = response.status_code
 
-        # -------------------------------------------------
-        # HTTP ERROR HANDLING
-        # -------------------------------------------------
-
         if status in {401, 403}:
-
             key_name = (
                 "OPENROUTER_API_KEY"
                 if self.provider == "openrouter"
@@ -516,29 +463,34 @@ class NemotronAIService:
 
         if status == 429:
             raise AIServiceError(
-                f"{provider_label} rate limit exceeded. "
-                "Please wait and retry.",
+                f"{provider_label} rate limit exceeded. Please retry later.",
                 429,
             )
 
         if status == 404:
             raise AIServiceError(
-                f"Model '{self.model}' or API endpoint was not found. "
-                "Check your model ID and provider configuration.",
+                f"Model '{self.model}' or API endpoint was not found.",
                 502,
             )
 
         if status == 400:
+            try:
+                error_data = response.json()
+                error_detail = str(
+                    error_data.get("error", error_data)
+                )[:400]
+            except ValueError:
+                error_detail = response.text[:400]
+
             raise AIServiceError(
-                f"{provider_label} rejected the request. "
-                "Check the model ID, token limit, and request settings.",
+                f"{provider_label} rejected the request: {error_detail}",
                 400,
             )
 
         if status >= 500:
             raise AIServiceError(
                 f"{provider_label} is temporarily unavailable "
-                f"(HTTP {status}). Please try again.",
+                f"(HTTP {status}).",
                 502,
             )
 
@@ -548,13 +500,8 @@ class NemotronAIService:
                 502,
             )
 
-        # -------------------------------------------------
-        # PARSE API RESPONSE
-        # -------------------------------------------------
-
         try:
             data = response.json()
-
         except ValueError as exc:
             raise AIServiceError(
                 f"{provider_label} returned invalid JSON.",
@@ -567,7 +514,6 @@ class NemotronAIService:
                 502,
             )
 
-        # Provider-level error.
         api_error = data.get("error")
 
         if api_error:
@@ -584,10 +530,6 @@ class NemotronAIService:
                 f"{error_message[:300]}",
                 502,
             )
-
-        # -------------------------------------------------
-        # EXTRACT COMPLETION
-        # -------------------------------------------------
 
         choices = data.get("choices")
 
@@ -615,20 +557,12 @@ class NemotronAIService:
             )
 
         message = choice.get("message") or {}
-
         content = self._extract_content(message)
 
         if content:
             return content
 
-        # -------------------------------------------------
-        # EMPTY RESPONSE DIAGNOSTICS
-        # -------------------------------------------------
-
-        finish_reason = choice.get(
-            "finish_reason",
-            "unknown",
-        )
+        finish_reason = choice.get("finish_reason", "unknown")
 
         usage = data.get("usage") or {}
 
@@ -647,9 +581,10 @@ class NemotronAIService:
         if not isinstance(completion_details, dict):
             completion_details = {}
 
-        reasoning_tokens = completion_details.get(
-            "reasoning_tokens",
-            "unknown",
+        reasoning_tokens = (
+            completion_details.get("reasoning_tokens")
+            or message.get("reasoning_tokens")
+            or "unknown"
         )
 
         request_id = data.get("id", "unknown")
@@ -657,28 +592,16 @@ class NemotronAIService:
 
         if finish_reason == "length":
             detail = (
-                "The model exhausted its output-token budget "
-                "before producing a final answer. Increase the "
-                "token limit if supported, reduce reasoning effort "
-                "if supported, or shorten the prompt."
+                "The model exhausted its output-token budget. "
+                "Check reasoning configuration, output limits, "
+                "and prompt size."
             )
-
         elif finish_reason == "tool_calls":
-            detail = (
-                "The model attempted a tool call instead of "
-                "returning a text response."
-            )
-
+            detail = "The model attempted a tool call instead of returning text."
         elif finish_reason == "content_filter":
-            detail = (
-                "The provider stopped generation because "
-                "of a content filter."
-            )
-
+            detail = "The provider stopped generation because of a content filter."
         else:
-            detail = (
-                "The provider returned no usable final text."
-            )
+            detail = "The provider returned no usable final text."
 
         raise AIServiceError(
             f"{provider_label}: {detail} "
@@ -687,6 +610,7 @@ class NemotronAIService:
             f"completion_tokens={completion_tokens}, "
             f"reasoning_tokens={reasoning_tokens}, "
             f"requested_max_tokens={output_limit}, "
+            f"reasoning_effort={self.reasoning_effort or 'provider default'}, "
             f"request_id={request_id}.",
             502,
         )
@@ -702,12 +626,6 @@ class NemotronAIService:
         temperature: float = 0.15,
         max_tokens: Optional[int] = None,
     ) -> Any:
-        """
-        Generate and parse a JSON response.
-
-        Uses the configured output-token limit unless
-        the caller explicitly supplies max_tokens.
-        """
 
         raw_response = self.chat_completion(
             system_prompt=system_prompt,
