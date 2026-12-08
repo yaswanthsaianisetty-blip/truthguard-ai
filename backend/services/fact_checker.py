@@ -31,6 +31,15 @@ AI_DISCLAIMER = (
     "or primary journalistic review."
 )
 
+# Keep model output limits centralized.
+CLAIM_EXTRACTION_MAX_TOKENS = 8192
+CLAIM_ANALYSIS_MAX_TOKENS = 8192
+FINAL_SUMMARY_MAX_TOKENS = 1200
+
+# Limit evidence prompt size to reduce reasoning-token consumption.
+MAX_EVIDENCE_SOURCES = 6
+MAX_EVIDENCE_SNIPPET_CHARS = 1200
+
 ProgressCallback = Callable[
     [str, str, str, int, Optional[dict[str, Any]]], None
 ]
@@ -68,6 +77,47 @@ def _emit(
         callback(stage, status, message, progress, detail)
 
 
+def _unverified_claim(
+    index: int,
+    item: dict[str, Any],
+    signals: dict[str, Any],
+    evidence: Optional[list[SearchEvidence]] = None,
+    explanation: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a safe UNVERIFIED result when evidence or AI output is unavailable."""
+
+    neutral = []
+
+    for ev in evidence or []:
+        try:
+            neutral.append(ev.to_dict())
+        except (AttributeError, TypeError):
+            continue
+
+    return {
+        "claim_index": index,
+        "claim_text": item.get("claim_text", ""),
+        "category": item.get("category", "General"),
+        "verdict": "UNVERIFIED",
+        "confidence_level": None,
+        "confidence_score": None,
+        "confidence_justification": (
+            "Confidence score omitted because the evidence or AI assessment "
+            "was insufficient."
+        ),
+        "explanation": explanation or (
+            "The available information was insufficient to produce a reliable "
+            "verdict. Independent verification is recommended."
+        ),
+        "missing_context": None,
+        "outdated_note": None,
+        "supporting_evidence": [],
+        "contradicting_evidence": [],
+        "neutral_evidence": neutral,
+        "verification_signals": signals,
+    }
+
+
 # ---------------------------------------------------------------------------
 # STAGE 1: INPUT PROCESSING
 # ---------------------------------------------------------------------------
@@ -93,6 +143,8 @@ def stage_claim_extraction(
     """Extract distinct, verifiable factual claims from an article."""
 
     limit = max_claims or Config.MAX_CLAIMS_PER_ANALYSIS
+    limit = max(1, int(limit))
+
     excerpt = article.text[:14000]
 
     system_prompt = (
@@ -122,7 +174,7 @@ def stage_claim_extraction(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         temperature=0.1,
-        max_tokens=8192,
+        max_tokens=CLAIM_EXTRACTION_MAX_TOKENS,
     )
 
     if not isinstance(result, dict):
@@ -158,7 +210,6 @@ def stage_claim_extraction(
         seen_texts.add(normalized)
 
         raw_queries = item.get("search_queries", [])
-
         queries = []
 
         if isinstance(raw_queries, list):
@@ -223,7 +274,7 @@ def stage_web_research(
             claim_text=claim["claim_text"],
             search_queries=claim.get("search_queries"),
             provider=search_provider,
-            max_sources=6,
+            max_sources=MAX_EVIDENCE_SOURCES,
         )
 
         researched.append(
@@ -436,46 +487,42 @@ def stage_ai_analysis(
 
         if not evidence:
             analyzed_claims.append(
-                {
-                    "claim_index": idx + 1,
-                    "claim_text": item["claim_text"],
-                    "category": item.get("category", "General"),
-                    "verdict": "UNVERIFIED",
-                    "confidence_level": None,
-                    "confidence_score": None,
-                    "confidence_justification": (
-                        "No reliable external web evidence was retrieved."
-                    ),
-                    "explanation": (
+                _unverified_claim(
+                    index=idx + 1,
+                    item=item,
+                    signals=signals,
+                    explanation=(
                         "Internet search returned no verifiable external sources "
                         "matching this claim. No verdict is forced when evidence is missing."
                     ),
-                    "missing_context": None,
-                    "outdated_note": None,
-                    "supporting_evidence": [],
-                    "contradicting_evidence": [],
-                    "neutral_evidence": [],
-                    "verification_signals": signals,
-                }
+                )
             )
             continue
 
+        # Normalize IDs so that source mapping is case-insensitive.
         evidence_by_id = {
-            ev.source_id: ev
+            str(ev.source_id).strip().upper(): ev
             for ev in evidence
+            if ev.source_id
         }
 
-        formatted_evidence = "\n\n".join(
-            (
-                f"[{ev.source_id}] Title: {ev.title}\n"
-                f"Domain: {ev.domain} | Credibility: "
-                f"{ev.credibility_label} ({ev.credibility_tier})\n"
-                f"Published Date: {ev.published_date or 'Not explicitly stated'}\n"
-                f"URL: {ev.url}\n"
-                f"Snippet: {ev.snippet}"
+        formatted_sources = []
+
+        for ev in evidence:
+            snippet = str(ev.snippet or "")[:MAX_EVIDENCE_SNIPPET_CHARS]
+
+            formatted_sources.append(
+                (
+                    f"[{ev.source_id}] Title: {ev.title}\n"
+                    f"Domain: {ev.domain} | Credibility: "
+                    f"{ev.credibility_label} ({ev.credibility_tier})\n"
+                    f"Published Date: {ev.published_date or 'Not explicitly stated'}\n"
+                    f"URL: {ev.url}\n"
+                    f"Snippet: {snippet}"
+                )
             )
-            for ev in evidence
-        )
+
+        formatted_evidence = "\n\n".join(formatted_sources)
 
         system_prompt = (
             "You are the Evidence Verification and Reasoning Agent of TruthGuard AI. "
@@ -491,6 +538,7 @@ def stage_ai_analysis(
             "Never force a verdict when evidence is weak or ambiguous. "
             "Never invent sources, URLs, titles, or dates. "
             "Only use source IDs appearing in the supplied evidence. "
+            "Keep the explanation concise and evidence-based. "
             "Return valid JSON with this schema:\n"
             "{"
             '"verdict":"SUPPORTED|FALSE|MISLEADING|UNVERIFIED|OUTDATED",'
@@ -511,15 +559,46 @@ def stage_ai_analysis(
             f"Retrieved External Evidence:\n{formatted_evidence}"
         )
 
-        ai_resp = ai_service.chat_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=0.1,
-            max_tokens=4096,
-        )
+        # A failed AI response should not terminate the entire pipeline.
+        try:
+            ai_resp = ai_service.chat_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.1,
+                max_tokens=CLAIM_ANALYSIS_MAX_TOKENS,
+            )
+
+        except AIServiceError as exc:
+            analyzed_claims.append(
+                _unverified_claim(
+                    index=idx + 1,
+                    item=item,
+                    signals=signals,
+                    evidence=evidence,
+                    explanation=(
+                        "The AI evidence-analysis request did not complete "
+                        f"successfully: {str(exc)[:300]}. "
+                        "This claim has been marked UNVERIFIED rather than "
+                        "assigning a verdict without a completed assessment."
+                    ),
+                )
+            )
+            continue
 
         if not isinstance(ai_resp, dict):
-            ai_resp = {}
+            analyzed_claims.append(
+                _unverified_claim(
+                    index=idx + 1,
+                    item=item,
+                    signals=signals,
+                    evidence=evidence,
+                    explanation=(
+                        "The AI returned an invalid response instead of the "
+                        "required structured assessment. This claim remains UNVERIFIED."
+                    ),
+                )
+            )
+            continue
 
         verdict = str(
             ai_resp.get("verdict", "UNVERIFIED")
@@ -536,13 +615,14 @@ def stage_ai_analysis(
                 return mapped
 
             for raw_id in id_list:
-                source_id = str(raw_id).strip().upper()
+                if not isinstance(raw_id, str):
+                    continue
 
-                if (
-                    source_id in evidence_by_id
-                    and source_id not in seen
-                ):
+                source_id = raw_id.strip().upper()
+
+                if source_id in evidence_by_id and source_id not in seen:
                     seen.add(source_id)
+
                     mapped.append(
                         evidence_by_id[source_id].to_dict()
                     )
@@ -562,12 +642,15 @@ def stage_ai_analysis(
         )
 
         assigned_ids = {
-            ev["source_id"]
+            str(ev.get("source_id", "")).strip().upper()
             for ev in supporting + contradicting + neutral
         }
 
+        # Any unassigned retrieved source is retained as neutral evidence.
         for ev in evidence:
-            if ev.source_id not in assigned_ids:
+            source_id = str(ev.source_id).strip().upper()
+
+            if source_id not in assigned_ids:
                 neutral.append(ev.to_dict())
 
         # Do not accept verdicts without appropriate cited evidence.
@@ -599,6 +682,12 @@ def stage_ai_analysis(
 
         missing_context = ai_resp.get("missing_context")
         outdated_note = ai_resp.get("outdated_note")
+
+        if not isinstance(missing_context, (str, type(None))):
+            missing_context = None
+
+        if not isinstance(outdated_note, (str, type(None))):
+            outdated_note = None
 
         analyzed_claims.append(
             {
@@ -681,7 +770,7 @@ def stage_final_report(
                 (
                     f"- Claim {claim['claim_index']}: "
                     f"[{claim['verdict']}] {claim['claim_text']} "
-                    f"-> {claim['explanation']}"
+                    f"-> {claim['explanation'][:500]}"
                 )
                 for claim in analyzed_claims
             )
@@ -700,7 +789,7 @@ def stage_final_report(
                     f"Claim Findings:\n{claims_digest}"
                 ),
                 temperature=0.15,
-                max_tokens=1000,
+                max_tokens=FINAL_SUMMARY_MAX_TOKENS,
             )
 
             overall_assessment = (
